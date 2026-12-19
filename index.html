@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shader sandbox</title>
+<meta name="claude:search" content="A browser-based test world for writing Minecraft Java shader packs (OptiFine / Iris style GLSL) without running Minecraft. Fly around a small voxel world, load or edit a pack's gbuffers, shadow, composite and final programs, hot-reload with Ctrl+S, inspect colortex and shadow buffers, and export the pack as a zip. Similar to a shader playground or ShaderToy, but for Minecraft shader packs.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#14161a;--panel:#1b1e24;--line:#2b2f37;--ink:#e6e8eb;--dim:#9aa1ab;--acc:#7bd88f;--warn:#f0c674;--err:#ff6b6b;--sel:#2c3a4d;
+  --mono:'IBM Plex Mono',ui-monospace,Menlo,Consolas,monospace}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 'IBM Plex Sans',system-ui,sans-serif;display:flex;flex-direction:column;overflow:hidden}
+header{display:flex;gap:8px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--line);flex-wrap:wrap;background:var(--panel)}
+header h1{font-size:15px;margin:0 10px 0 2px;font-weight:600;white-space:nowrap}
+header h1 span{color:var(--acc)}
+button,select,input[type=number]{font:inherit;color:var(--ink);background:#252a32;border:1px solid var(--line);border-radius:6px;padding:5px 10px;min-height:32px}
+button:hover{background:#2e343e}button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+button.primary{background:#2f6b3d;border-color:#3c8a4e}button.primary:hover{background:#357a46}
+.sp{flex:1}
+main{flex:1;display:flex;min-height:0}
+#view{position:relative;flex:1;min-width:0;background:#000}
+#c{width:100%;height:100%;display:block;image-rendering:pixelated;cursor:crosshair}
+#hud{position:absolute;left:8px;top:8px;font:12px/1.4 var(--mono);background:#000a;padding:4px 8px;border-radius:4px;pointer-events:none;white-space:pre}
+#hint{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);font-size:13px;background:#000b;padding:6px 12px;border-radius:6px;pointer-events:none;white-space:nowrap}
+#banner{position:absolute;left:8px;right:8px;bottom:52px;background:#3a1518ee;border:1px solid var(--err);border-radius:6px;padding:8px 12px;display:none;cursor:pointer}
+#banner b{color:var(--err)}
+aside{width:min(46%,640px);border-left:1px solid var(--line);display:flex;flex-direction:column;background:var(--panel)}
+aside.hidden{display:none}
+.tabs{display:flex;border-bottom:1px solid var(--line)}
+.tabs button{border:0;border-radius:0;background:none;padding:8px 14px;color:var(--dim);border-bottom:2px solid transparent}
+.tabs button.on{color:var(--ink);border-bottom-color:var(--acc)}
+.tab{display:none;flex:1;min-height:0;flex-direction:column}.tab.on{display:flex}
+.files{display:flex;gap:6px;padding:6px;border-bottom:1px solid var(--line);align-items:center}
+.files select{flex:1}
+.ed{flex:1;display:flex;min-height:0;font:13px/1.5 var(--mono)}
+#gut{padding:6px 6px 6px 0;text-align:right;color:#5c6370;user-select:none;overflow:hidden;white-space:pre;min-width:44px;background:#171a1f}
+#code{flex:1;resize:none;border:0;margin:0;padding:6px 8px;background:#15171b;color:var(--ink);font:inherit;tab-size:4;white-space:pre;overflow:auto;outline:none}
+#code.err-line{background-image:none}
+.edfoot{display:flex;gap:8px;padding:6px;border-top:1px solid var(--line);align-items:center;font-size:12px;color:var(--dim)}
+#log{flex:1;overflow:auto;padding:4px 0;font:12px/1.45 var(--mono)}
+#log div{padding:3px 10px;border-bottom:1px solid #22262d;white-space:pre-wrap;overflow-wrap:anywhere}
+#log .error{color:var(--err)}#log .warn{color:var(--warn)}#log .info{color:var(--dim)}#log .ok{color:var(--acc)}
+#log a{color:#8ab4f8;cursor:pointer;text-decoration:underline}
+.world{padding:12px;overflow:auto;display:grid;gap:14px;align-content:start}
+.world label{display:grid;gap:4px;font-size:13px;color:var(--dim)}
+.world label b{color:var(--ink);font-weight:500}
+.world input[type=range]{width:100%;accent-color:var(--acc)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.keys{font-size:13px;color:var(--dim);line-height:1.7}
+kbd{font:12px var(--mono);background:#2a2f37;border:1px solid #3a404a;border-radius:4px;padding:0 5px;color:var(--ink)}
+dialog{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;width:min(900px,92vw);height:80vh;padding:0}
+dialog[open]{display:flex;flex-direction:column}
+dialog pre{flex:1;margin:0;overflow:auto;padding:10px;font:12px/1.5 var(--mono)}
+dialog .row{padding:8px 10px;border-bottom:1px solid var(--line)}
+@media(max-width:800px){main{flex-direction:column}aside{width:auto;height:50%;border-left:0;border-top:1px solid var(--line)}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Shader <span>sandbox</span></h1>
+  <select id="packSel" aria-label="Shader pack"></select>
+  <button id="loadZip" title="Load a shader pack .zip">Load .zip</button>
+  <button id="loadDir" title="Load an unzipped shader pack folder">Load folder</button>
+  <button id="newPack" title="Start a new pack from a tiny template">New pack</button>
+  <button id="exportZip" title="Download this pack as a zip for Minecraft's shaderpacks folder">Export .zip</button>
+  <span class="sp"></span>
+  <button id="reload" class="primary" title="Recompile every program (Ctrl+S)">Reload <kbd>Ctrl S</kbd></button>
+  <button id="togglePanel" title="Show or hide the side panel">Panel</button>
+  <input type="file" id="zipIn" accept=".zip" hidden>
+  <input type="file" id="dirIn" webkitdirectory multiple hidden>
+</header>
+<main>
+  <div id="view">
+    <canvas id="c" tabindex="0" aria-label="3D world view"></canvas>
+    <div id="hud"></div>
+    <div id="banner"></div>
+    <div id="hint">Click the world to look around · <kbd>W A S D</kbd> move · <kbd>Space</kbd>/<kbd>Shift</kbd> up/down · <kbd>Esc</kbd> release</div>
+  </div>
+  <aside id="panel">
+    <div class="tabs" role="tablist">
+      <button data-tab="code" class="on">Code</button><button data-tab="log">Log <span id="logCount"></span></button><button data-tab="world">World</button>
+    </div>
+    <section class="tab on" id="tab-code">
+      <div class="files">
+        <select id="fileSel" aria-label="File"></select>
+        <button id="newFile" title="Add a file to the pack">+ File</button>
+        <button id="revert" title="Throw away your edits to this bundled pack">Revert pack</button>
+      </div>
+      <div class="ed"><div id="gut">1</div><textarea id="code" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Shader source"></textarea></div>
+      <div class="edfoot"><span id="edStatus">Edits are kept in this browser. Ctrl+S recompiles.</span><span class="sp"></span><span id="cursor"></span></div>
+    </section>
+    <section class="tab" id="tab-log"><div class="edfoot"><button id="clearLog">Clear</button><span>Compiler errors link to the line in your file.</span></div><div id="log"></div></section>
+    <section class="tab" id="tab-world">
+      <div class="world">
+        <label>Time of day <b id="timeOut"></b><input type="range" id="time" min="0" max="23999" step="1" value="2000"></label>
+        <div class="row">Speed
+          <select id="speed"><option value="0">paused</option><option value="1" selected>normal (20 ticks/s)</option><option value="10">10×</option><option value="60">60×</option></select>
+          <button data-t="1000">Morning</button><button data-t="6000">Noon</button><button data-t="12500">Sunset</button><button data-t="18000">Midnight</button>
+        </div>
+        <label>Rain strength <b id="rainOut">0</b><input type="range" id="rain" min="0" max="1" step="0.01" value="0"></label>
+        <label>Render scale (lower is faster) <b id="scaleOut">1.0</b><input type="range" id="scale" min="0.25" max="1" step="0.05" value="1"></label>
+        <label>Render distance <b id="rdOut"></b><input type="range" id="rd" min="48" max="160" step="16" value="112"></label>
+        <label>Field of view <b id="fovOut"></b><input type="range" id="fov" min="30" max="110" step="1" value="70"></label>
+        <label>Buffer viewer (picture-in-picture)
+          <select id="dbg"><option value="off">off</option>
+            <option>colortex0</option><option>colortex1</option><option>colortex2</option><option>colortex3</option><option>colortex4</option><option>colortex5</option><option>colortex6</option><option>colortex7</option>
+            <option>depthtex0</option><option>depthtex1</option><option>shadowtex0</option><option>shadowtex1</option><option>shadowcolor0</option><option>shadowcolor1</option></select></label>
+        <div class="row"><label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="nv"> Night vision</label><button id="home">Back to spawn</button></div>
+        <div class="keys"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> fly · <kbd>Space</kbd> up · <kbd>Shift</kbd> down · <kbd>Ctrl</kbd> fast · arrow keys look (no mouse needed) · <kbd>T</kbd> pause time · <kbd>F1</kbd> hide panel</div>
+        <div class="keys" id="pipeInfo"></div>
+      </div>
+    </section>
+  </aside>
+</main>
+<dialog id="genDlg"><div class="row"><b id="genTitle">Generated GLSL ES</b><span class="sp"></span><button id="genCopy">Copy</button><button id="genClose">Close</button></div><pre id="genPre"></pre></dialog>
+
+<script src="js/math.js"></script>
+<script src="js/textures.js"></script>
+<script src="js/world.js"></script>
+<script src="js/zip.js"></script>
+<script src="js/pack.js"></script>
+<script src="js/translate.js"></script>
+<script src="js/builtin.js"></script>
+<script src="js/pipeline.js"></script>
+<script src="js/renderer.js"></script>
+<script src="js/packs-data.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
