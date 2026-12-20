@@ -12,6 +12,9 @@ const GBUFFER_FALLBACK = {
 };
 const COMPOSITE_GROUPS = ['prepare', 'deferred', 'composite'];
 
+// Formats the sandbox stores as half floats although the real format is normalized: writes get clamped (translate.js).
+const EMULATED_NORMALIZED = { R16: 'unorm', RG16: 'unorm', RGB16: 'unorm', RGBA16: 'unorm',
+  R8_SNORM: 'snorm', RGBA8_SNORM: 'snorm', RGBA16_SNORM: 'snorm', RGB16_SNORM: 'snorm' };
 const FORMATS = { // OptiFine format name -> [internalFormat, format, type, needsFloatExt]
   R8: ['R8', 'RED', 'UNSIGNED_BYTE'], RG8: ['RG8', 'RG', 'UNSIGNED_BYTE'], RGB8: ['RGBA8', 'RGBA', 'UNSIGNED_BYTE'],
   RGBA8: ['RGBA8', 'RGBA', 'UNSIGNED_BYTE'], RGBA: ['RGBA8', 'RGBA', 'UNSIGNED_BYTE'], RGB: ['RGBA8', 'RGBA', 'UNSIGNED_BYTE'],
@@ -137,7 +140,7 @@ class Pipeline {
       names.push('final');
     }
     const errors = [];
-    const sourcesSeen = [];
+    const sourcesSeen = [], jobs = [];
     for (const name of names) {
       const found = pack.findProgram(name);
       if (!found) continue;
@@ -148,6 +151,15 @@ class Pipeline {
       try {
         const v = pack.expand(found.vsh), f = pack.expand(found.fsh);
         sourcesSeen.push(v.text, f.text);
+        jobs.push({ name, kind, v, f });
+      } catch (e) {
+        errors.push({ program: name, file: e.loc ? e.loc.file : '', line: e.loc ? e.loc.line : 0, message: e.message });
+      }
+    }
+    // option consts (buffer formats...) first: compiling needs to know which buffers are normalized
+    for (const t of sourcesSeen) Object.assign(this.consts, scanConsts(t));
+    for (const { name, kind, v, f } of jobs) {
+      try {
         this.programs[name] = this.compile(name, kind, v, f);
       } catch (e) {
         if (e instanceof ShaderCompileError) errors.push(...e.errors.map(x => ({ ...x, generated: e.sources })));
@@ -159,12 +171,28 @@ class Pipeline {
       this.programs['builtin:' + n] = this.compile('builtin:' + n, n === 'final' ? 'final' : 'gbuffers', mk('.vsh'), mk('.fsh'));
     }
     if (errors.length) { this.destroy(); throw new ShaderCompileError('pack', errors, ''); }
-    for (const t of sourcesSeen) Object.assign(this.consts, scanConsts(t));
+  }
+
+  // colortex<i>Format, also under its legacy name (gaux3Format...)
+  colortexFormat(i) {
+    let f;
+    for (const nm of ['colortex' + i, ...Object.entries(LEGACY_BUFFER_NAMES).filter(([, v]) => v === i).map(([k]) => k)])
+      if (this.consts[nm + 'Format']) f = this.consts[nm + 'Format'];
+    return f;
+  }
+  // 'unorm' / 'snorm' if writes from a program of this kind to buffer i must be clamped (see EMULATED_NORMALIZED)
+  normalizedMode(kind, i) {
+    if (i === undefined || i < 0) return null;
+    const c = this.consts;
+    const f = kind === 'shadow' ? (i === 0 ? c.shadowcolor0Format || c.shadowcolorFormat : i === 1 ? c.shadowcolor1Format : null)
+      : kind === 'gbuffers' || kind === 'composite' ? this.colortexFormat(i) : null;
+    return EMULATED_NORMALIZED[f] || null;
   }
 
   compile(name, kind, v, f) {
     const gl = this.gl;
-    const tr = translateProgram(v.text, f.text, { name, kind, alphaTest: kind === 'gbuffers' || kind === 'shadow' });
+    const tr = translateProgram(v.text, f.text, { name, kind, alphaTest: kind === 'gbuffers' || kind === 'shadow',
+      clampFor: i => this.normalizedMode(kind, i) });
     for (const w of tr.warnings) this.log('info', `${name}: ${w}`);
     const vs = compileWithFixes(gl, gl.VERTEX_SHADER, tr.vs, tr.vsPreLines, v.map, tr.intIdents.vertex, name, 'vertex', this.notes);
     const fs = compileWithFixes(gl, gl.FRAGMENT_SHADER, tr.fs, tr.fsPreLines, f.map, tr.intIdents.fragment, name, 'fragment', this.notes);

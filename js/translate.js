@@ -51,6 +51,13 @@ const TEXTURE_FUNCS = [
   ['textureSize2D', 'textureSize'],
 ];
 
+// iris_unorm / iris_snorm: clamp like a write to a normalized texture, NaN -> 0 (selected without arithmetic,
+// so a NaN can't leak through). One line, because preamble entries must each be a single line.
+const NORMALIZED_HELPERS = ['float', 'vec2', 'vec3', 'vec4'].map(t => (t === 'float'
+  ? 'float iris_unorm(float v) { return v > 0.0 ? min(v, 1.0) : 0.0; } float iris_snorm(float v) { return abs(v) >= 0.0 ? clamp(v, -1.0, 1.0) : 0.0; }'
+  : `${t} iris_unorm(${t} v) { return mix(${t}(0.0), min(v, ${t}(1.0)), greaterThan(v, ${t}(0.0))); } ` +
+    `${t} iris_snorm(${t} v) { return mix(${t}(0.0), clamp(v, -1.0, 1.0), greaterThanEqual(abs(v), ${t}(0.0))); }`)).join(' ');
+
 // Replace comments with whitespace, keeping newlines (and therefore line numbers).
 function stripComments(src) {
   return src.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, m => m.replace(/[^\n]/g, ' '));
@@ -90,8 +97,9 @@ function parseVersion(text) {
 
 /**
  * Translate one program (vertex + fragment, already #include-expanded).
- * opts: { name, kind: 'gbuffers'|'shadow'|'composite'|'final'|'builtin', alphaTest: bool }
- * returns { vs, fs, vsPre, fsPre, outputs:[{location, name}], drawBuffers, intIdents:{vs,fs}, warnings }
+ * opts: { name, kind: 'gbuffers'|'shadow'|'composite'|'final'|'builtin', alphaTest: bool,
+ *         clampFor?: buffer index -> 'unorm' | 'snorm' | null  (see "normalized formats" below) }
+ * returns { vs, fs, vsPre, fsPre, outputs:[{location, name, type}], drawBuffers, intIdents:{vs,fs}, warnings }
  */
 function translateProgram(vsText, fsText, opts) {
   const warnings = [];
@@ -157,14 +165,14 @@ function translateProgram(vsText, fsText, opts) {
   // ---- fragment outputs
   const outputs = [];
   const compatOuts = [...new Set([...fs.matchAll(/\biris_FragData(\d+)\b/g)].map(m => +m[1]))].sort((a, b) => a - b);
-  for (const i of compatOuts) { fsPre.push(`layout(location = ${i}) out vec4 iris_FragData${i};`); outputs.push({ location: i, name: 'iris_FragData' + i }); }
+  for (const i of compatOuts) { fsPre.push(`layout(location = ${i}) out vec4 iris_FragData${i};`); outputs.push({ location: i, name: 'iris_FragData' + i, type: 'vec4' }); }
   // user-declared "out vec4 foo;" (core-style). Add locations in declaration order where missing.
   let auto = 0;
   fs = fs.replace(/^([ \t]*)(layout\s*\(([^)]*)\)\s*)?out\s+(\w+)\s+(\w+)\s*;/gm, (all, ind, lay, layInner, type, name) => {
     let loc = lay && /location\s*=\s*(\d+)/.exec(layInner);
     loc = loc ? +loc[1] : auto;
     auto = loc + 1;
-    outputs.push({ location: loc, name });
+    outputs.push({ location: loc, name, type });
     return `${ind}layout(location = ${loc}) out ${type} ${name};`;
   });
 
@@ -175,6 +183,22 @@ function translateProgram(vsText, fsText, opts) {
     fs = fs.replace(/\bvoid\s+main\s*\(\s*(void)?\s*\)/, 'void iris_user_main()');
     fsPre.push('uniform float iris_alphaTestRef;');
     fsPost = '\nvoid main() { iris_user_main(); if (iris_FragData0.a < iris_alphaTestRef) discard; }\n';
+  }
+
+  // Normalized formats: WebGL2 can't render to 16-bit normalized (RGBA16...) or SNORM textures, so the
+  // sandbox stores those buffers as half floats. A real GPU clamps every write to such a buffer to
+  // 0..1 (or -1..1) and stores NaN as 0, and packs rely on it. So clamp those outputs the same way.
+  const targetList = dirs.renderTargets || dirs.drawBuffers;
+  const clamps = !opts.clampFor ? [] : outputs
+    .map(o => ({ ...o, mode: opts.clampFor(targetList ? targetList[o.location] : o.location) }))
+    .filter(o => o.mode && /^(float|vec[234])$/.test(o.type));
+  if (clamps.length && (fsPost || /\bvoid\s+main\s*\(\s*(void)?\s*\)/.test(fs))) {
+    if (!fsPost) {
+      fs = fs.replace(/\bvoid\s+main\s*\(\s*(void)?\s*\)/, 'void iris_user_main()');
+      fsPost = '\nvoid main() { iris_user_main(); }\n';
+    }
+    fsPre.push(NORMALIZED_HELPERS);
+    fsPost = fsPost.replace(/\s*\}\n$/, clamps.map(o => ` ${o.name} = iris_${o.mode}(${o.name});`).join('') + ' }\n');
   }
 
   // Collect int-typed globals for the implicit int->float fixer (in compile step)
