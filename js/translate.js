@@ -99,13 +99,15 @@ function translateProgram(vsText, fsText, opts) {
   const dirs = scanDirectives(fsText);
 
   const prep = (text, info, stage) => {
-    let t = stripComments(text);
+    let t = GlslFix.removeStraySemicolons(stripComments(text));
     t = t.replace(/^[ \t]*#version[^\n]*/m, '');
     t = t.replace(/^[ \t]*#extension[^\n]*/gm, m => { warnings.push(`${stage}: ignored "${m.trim()}" (not needed in WebGL2)`); return ''; });
     // float suffixes (1.0f) are not allowed in GLSL ES 3.00
     t = t.replace(/(\b\d+\.\d*|\.\d+|\b\d+)([eE][+-]?\d+)?[fF]\b/g, (s, a, e) => (/[.eE]/.test(a + (e || '')) ? a + (e || '') : a + '.0'));
     // 'texture' is an ordinary identifier in #version 120 (often the atlas sampler), but a function later.
-    if (info.version < 130) t = t.replace(/\btexture\b/g, 'iris_texture');
+    // Packs written for 130+ still often declare "uniform sampler2D texture;" and call texture2D(texture, ...);
+    // desktop GLSL lets the variable hide the function. Rename it before texture2D() becomes texture().
+    if (info.version < 130 || /\b[iu]?sampler\w*\s+texture\b/.test(t)) t = t.replace(/\btexture\b/g, 'iris_texture');
     for (const w of RESERVED_ES) t = t.replace(new RegExp('\\b' + w + '\\b', 'g'), 'iris_kw_' + w);
     for (const [a, b] of TEXTURE_FUNCS) t = t.replace(new RegExp('\\b' + a + '\\s*\\(', 'g'), b + '(');
     for (const [a, b] of Object.entries(COMPAT_UNIFORMS)) t = t.replace(new RegExp('\\b' + a + '\\b', 'g'), b);
@@ -191,21 +193,28 @@ function translateProgram(vsText, fsText, opts) {
 
 // ---------------------------------------------------------------- implicit conversion fixer
 // Desktop GLSL silently converts int -> float ("float x = 1;", "1.0 / shadowMapResolution").
-// GLSL ES does not. When WebGL rejects a line for a type mismatch we rewrite just that line:
-//   level 1: integer literals -> float literals (outside [] and int constructors)
+// GLSL ES does not. When WebGL rejects a statement for a type mismatch, GlslFix (glslfix.js) types the
+// statement and inserts exactly the conversions desktop GLSL would have made. If it can't make sense of
+// a line, this blunter fallback rewrites just that line:
+//   level 1: integer literals -> float literals (outside simple [] indices, int declarations and int constructors)
 //   level 2: also wrap known int variables in float(...)
-const CONVERSION_ERR = /cannot convert|wrong operand types|no matching overloaded function|dimension mismatch|mismatch|type mismatch|constructor|operands|implicit/i;
+const CONVERSION_ERR = /cannot convert|wrong operand types|no matching overloaded function|dimension mismatch|mismatch|type mismatch|constructor|operands|implicit|return is not matching/i;
 
 function floatifyLine(line, level, ints) {
-  // protect bracketed index expressions and integer constructors
+  // protect simple index expressions, int declarations' initializers and integer constructors
   const keep = [];
-  let s = line.replace(/\[[^\[\]]*\]|\b(?:int|ivec[234]|uint|uvec[234]|texelFetch|textureSize|bool)\s*\([^()]*\)|#\w+.*$/g, m => { keep.push(m); return `\u0001${keep.length - 1}\u0001`; });
-  s = s.replace(/(^|[^\w.])(\d+)(?![\w.]|\u0001)/g, (m, pre, num) => pre + num + '.0');
+  const protect = m => { keep.push(m); return `\u0001${keep.length - 1}\u0001`; };
+  let s = line.replace(/#\w+.*$/, protect)
+    .replace(/\b(?:int|uint|ivec[234]|uvec[234])\s+\w+\s*=[^,;]*/g, protect)
+    .replace(/\[[^\[\]()]*\]|\b(?:int|ivec[234]|uint|uvec[234]|texelFetch|textureSize|bool)\s*\([^()]*\)/g, protect);
+  // only plain decimal integers become floats; 1e-06, 0x1F, 2u and 1.5 are left alone
+  s = s.replace(/(^|[^\w.])((?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+|0[xX][0-9a-fA-F]+[uU]?|\d+[uU]?)(?![\w.]|\u0001)/g,
+    (m, pre, num) => (/^\d+$/.test(num) ? pre + num + '.0' : m));
   if (level >= 2) {
     for (const entry of ints) {
       const [name, type] = entry.split(':');
       const ft = type === 'int' ? 'float' : 'vec' + type.slice(-1);
-      s = s.replace(new RegExp('(^|[^\\w.])' + name + '\\b(?!\\s*[\\[(=]|\\s*\\.\\s*[xyzwrgba]+\\s*=)', 'g'), (m, pre) => `${pre}${ft}(${name})`);
+      s = s.replace(new RegExp('(^|[^\\w.])' + name + '\\b(?!\\s*[\\[(]|\\s*=(?!=)|\\s*\\.\\s*[xyzwrgba]+\\s*=)', 'g'), (m, pre) => `${pre}${ft}(${name})`);
     }
   }
   return s.replace(/\u0001(\d+)\u0001/g, (_, i) => keep[+i]);

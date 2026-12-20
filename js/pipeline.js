@@ -36,35 +36,75 @@ class ShaderCompileError extends Error {
 let TEX_ID = 1;
 
 // ---------------------------------------------------------------- compiling
+const FIX_NOTES = {
+  conv: ['info', 'auto-converted int → float (desktop GLSL allows the implicit conversion; WebGL doesn\'t). Iris accepts the original; writing e.g. 2.0 instead of 2, or float(i), is the portable form.'],
+  seq: ['info', 'split a comma expression with a void call into separate statements (GLSL ES doesn\'t allow void operands of ","; NVIDIA does).'],
+  const: ['warn', 'removed "const": its initializer isn\'t a constant expression. NVIDIA\'s driver accepts that, but strict compilers (AMD/Mesa, macOS, WebGL) reject it, so the pack may fail there too. Drop the "const" to make it portable.'],
+};
+
+// Compile one stage. When WebGL rejects code that desktop GLSL accepts, repair the offending lines and retry:
+//  - a "const" whose initializer isn't constant (NVIDIA-only leniency): drop the const;
+//  - a comma expression with a void call in it (also NVIDIA-only): split it into statements;
+//  - implicit int -> float conversions: GlslFix types the statement and adds explicit conversions;
+//    lines it can't handle get the older literal-rewriting fallback (floatifyLine).
 function compileWithFixes(gl, type, src, preLines, map, ints, programName, stageName, notes) {
-  const orig = src.split('\n'), lines = orig.slice(), level = {};
-  for (let iter = 0; iter < 60; iter++) {
+  let text = src;
+  const fixedBy = {}, typerTried = new Set(), legacy = {}; // line -> note kind / tried / {level, base}
+  for (let iter = 0; iter < 80; iter++) {
     const sh = gl.createShader(type);
-    gl.shaderSource(sh, lines.join('\n'));
+    gl.shaderSource(sh, text);
     gl.compileShader(sh);
     if (gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-      for (const l of Object.keys(level)) {
+      for (const [l, kind] of Object.entries(fixedBy)) {
         const loc = map[l - preLines - 1];
-        if (loc) notes.push({ level: 'info', program: programName, file: loc.file, line: loc.line,
-          message: `auto-converted int → float (desktop GLSL allows the implicit conversion; WebGL doesn't). Iris accepts the original; writing e.g. 2.0 instead of 2 is the portable form.` });
+        if (loc) notes.push({ level: FIX_NOTES[kind][0], program: programName, file: loc.file, line: loc.line, message: FIX_NOTES[kind][1] });
       }
       return sh;
     }
     const log = gl.getShaderInfoLog(sh) || 'unknown compile error';
     gl.deleteShader(sh);
     const errs = [...log.matchAll(/ERROR:\s*\d+:(\d+):\s*(.*)/g)].map(m => ({ line: +m[1], msg: m[2] }));
-    const fixable = errs.filter(e => e.line > preLines && CONVERSION_ERR.test(e.msg) && (level[e.line] || 0) < 2);
-    if (!fixable.length) {
-      const list = (errs.length ? errs : [{ line: 0, msg: log }]).map(e => {
-        const loc = map[e.line - preLines - 1];
-        return { program: programName, stage: stageName, file: loc ? loc.file : '(generated preamble)', line: loc ? loc.line : e.line, message: e.msg.trim() };
-      });
-      throw new ShaderCompileError(programName, list, lines.join('\n'));
+    const userErrs = errs.filter(e => e.line > preLines);
+    const lines = text.split('\n');
+    let changed = false;
+
+    for (const e of userErrs) {
+      if (!/assigning non-constant to 'const/.test(e.msg) || fixedBy[e.line] === 'const') continue;
+      const next = lines[e.line - 1].replace(/\bconst\s+/, '');
+      if (next !== lines[e.line - 1]) { lines[e.line - 1] = next; fixedBy[e.line] = 'const'; changed = true; }
     }
-    for (const e of fixable) {
-      level[e.line] = (level[e.line] || 0) + 1;
-      lines[e.line - 1] = floatifyLine(orig[e.line - 1], level[e.line], ints);
+    if (changed) { text = lines.join('\n'); continue; }
+
+    for (const l of new Set(userErrs.filter(e => /sequence operator is not allowed for void/.test(e.msg)).map(e => e.line))) {
+      if (fixedBy[l] === 'seq') continue;
+      const next = GlslFix.splitVoidSequence(text, l);
+      if (next !== text) { text = next; fixedBy[l] = 'seq'; changed = true; }
     }
+    if (changed) continue;
+
+    const conv = [...new Set(userErrs.filter(e => CONVERSION_ERR.test(e.msg)).map(e => e.line))];
+    const fresh = conv.filter(l => !typerTried.has(l));
+    if (fresh.length) {
+      const r = GlslFix.fixLines(text, fresh);
+      fresh.forEach(l => typerTried.add(l));
+      for (const l of r.changed) { typerTried.add(l); fixedBy[l] = fixedBy[l] || 'conv'; }
+      if (r.text !== text) { text = r.text; continue; }
+    }
+    for (const l of conv) {
+      if (fixedBy[l] === 'conv' && !legacy[l]) continue; // GlslFix already handled this line; don't second-guess it
+      const st = legacy[l] || (legacy[l] = { level: 0, base: lines[l - 1] });
+      if (st.level >= 2) continue;
+      st.level++;
+      const next = floatifyLine(st.base, st.level, ints);
+      if (next !== lines[l - 1]) { lines[l - 1] = next; fixedBy[l] = 'conv'; changed = true; }
+    }
+    if (changed) { text = lines.join('\n'); continue; }
+
+    const list = (errs.length ? errs : [{ line: 0, msg: log }]).map(e => {
+      const loc = map[e.line - preLines - 1];
+      return { program: programName, stage: stageName, file: loc ? loc.file : '(generated preamble)', line: loc ? loc.line : e.line, message: e.msg.trim() };
+    });
+    throw new ShaderCompileError(programName, list, text);
   }
   throw new ShaderCompileError(programName, [{ program: programName, stage: stageName, file: '?', line: 0, message: 'too many automatic fixes; giving up' }], src);
 }
