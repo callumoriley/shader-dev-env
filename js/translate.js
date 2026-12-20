@@ -51,6 +51,13 @@ const TEXTURE_FUNCS = [
   ['textureSize2D', 'textureSize'],
 ];
 
+// iris_unorm / iris_snorm: clamp like a write to a normalized texture, NaN -> 0 (selected without arithmetic,
+// so a NaN can't leak through). One line, because preamble entries must each be a single line.
+const NORMALIZED_HELPERS = ['float', 'vec2', 'vec3', 'vec4'].map(t => (t === 'float'
+  ? 'float iris_unorm(float v) { return v > 0.0 ? min(v, 1.0) : 0.0; } float iris_snorm(float v) { return abs(v) >= 0.0 ? clamp(v, -1.0, 1.0) : 0.0; }'
+  : `${t} iris_unorm(${t} v) { return mix(${t}(0.0), min(v, ${t}(1.0)), greaterThan(v, ${t}(0.0))); } ` +
+    `${t} iris_snorm(${t} v) { return mix(${t}(0.0), clamp(v, -1.0, 1.0), greaterThanEqual(abs(v), ${t}(0.0))); }`)).join(' ');
+
 // Replace comments with whitespace, keeping newlines (and therefore line numbers).
 function stripComments(src) {
   return src.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, m => m.replace(/[^\n]/g, ' '));
@@ -90,8 +97,9 @@ function parseVersion(text) {
 
 /**
  * Translate one program (vertex + fragment, already #include-expanded).
- * opts: { name, kind: 'gbuffers'|'shadow'|'composite'|'final'|'builtin', alphaTest: bool }
- * returns { vs, fs, vsPre, fsPre, outputs:[{location, name}], drawBuffers, intIdents:{vs,fs}, warnings }
+ * opts: { name, kind: 'gbuffers'|'shadow'|'composite'|'final'|'builtin', alphaTest: bool,
+ *         clampFor?: buffer index -> 'unorm' | 'snorm' | null  (see "normalized formats" below) }
+ * returns { vs, fs, vsPre, fsPre, outputs:[{location, name, type}], drawBuffers, intIdents:{vs,fs}, warnings }
  */
 function translateProgram(vsText, fsText, opts) {
   const warnings = [];
@@ -99,13 +107,15 @@ function translateProgram(vsText, fsText, opts) {
   const dirs = scanDirectives(fsText);
 
   const prep = (text, info, stage) => {
-    let t = stripComments(text);
+    let t = GlslFix.removeStraySemicolons(stripComments(text));
     t = t.replace(/^[ \t]*#version[^\n]*/m, '');
     t = t.replace(/^[ \t]*#extension[^\n]*/gm, m => { warnings.push(`${stage}: ignored "${m.trim()}" (not needed in WebGL2)`); return ''; });
     // float suffixes (1.0f) are not allowed in GLSL ES 3.00
     t = t.replace(/(\b\d+\.\d*|\.\d+|\b\d+)([eE][+-]?\d+)?[fF]\b/g, (s, a, e) => (/[.eE]/.test(a + (e || '')) ? a + (e || '') : a + '.0'));
     // 'texture' is an ordinary identifier in #version 120 (often the atlas sampler), but a function later.
-    if (info.version < 130) t = t.replace(/\btexture\b/g, 'iris_texture');
+    // Packs written for 130+ still often declare "uniform sampler2D texture;" and call texture2D(texture, ...);
+    // desktop GLSL lets the variable hide the function. Rename it before texture2D() becomes texture().
+    if (info.version < 130 || /\b[iu]?sampler\w*\s+texture\b/.test(t)) t = t.replace(/\btexture\b/g, 'iris_texture');
     for (const w of RESERVED_ES) t = t.replace(new RegExp('\\b' + w + '\\b', 'g'), 'iris_kw_' + w);
     for (const [a, b] of TEXTURE_FUNCS) t = t.replace(new RegExp('\\b' + a + '\\s*\\(', 'g'), b + '(');
     for (const [a, b] of Object.entries(COMPAT_UNIFORMS)) t = t.replace(new RegExp('\\b' + a + '\\b', 'g'), b);
@@ -155,14 +165,14 @@ function translateProgram(vsText, fsText, opts) {
   // ---- fragment outputs
   const outputs = [];
   const compatOuts = [...new Set([...fs.matchAll(/\biris_FragData(\d+)\b/g)].map(m => +m[1]))].sort((a, b) => a - b);
-  for (const i of compatOuts) { fsPre.push(`layout(location = ${i}) out vec4 iris_FragData${i};`); outputs.push({ location: i, name: 'iris_FragData' + i }); }
+  for (const i of compatOuts) { fsPre.push(`layout(location = ${i}) out vec4 iris_FragData${i};`); outputs.push({ location: i, name: 'iris_FragData' + i, type: 'vec4' }); }
   // user-declared "out vec4 foo;" (core-style). Add locations in declaration order where missing.
   let auto = 0;
   fs = fs.replace(/^([ \t]*)(layout\s*\(([^)]*)\)\s*)?out\s+(\w+)\s+(\w+)\s*;/gm, (all, ind, lay, layInner, type, name) => {
     let loc = lay && /location\s*=\s*(\d+)/.exec(layInner);
     loc = loc ? +loc[1] : auto;
     auto = loc + 1;
-    outputs.push({ location: loc, name });
+    outputs.push({ location: loc, name, type });
     return `${ind}layout(location = ${loc}) out ${type} ${name};`;
   });
 
@@ -173,6 +183,22 @@ function translateProgram(vsText, fsText, opts) {
     fs = fs.replace(/\bvoid\s+main\s*\(\s*(void)?\s*\)/, 'void iris_user_main()');
     fsPre.push('uniform float iris_alphaTestRef;');
     fsPost = '\nvoid main() { iris_user_main(); if (iris_FragData0.a < iris_alphaTestRef) discard; }\n';
+  }
+
+  // Normalized formats: WebGL2 can't render to 16-bit normalized (RGBA16...) or SNORM textures, so the
+  // sandbox stores those buffers as half floats. A real GPU clamps every write to such a buffer to
+  // 0..1 (or -1..1) and stores NaN as 0, and packs rely on it. So clamp those outputs the same way.
+  const targetList = dirs.renderTargets || dirs.drawBuffers;
+  const clamps = !opts.clampFor ? [] : outputs
+    .map(o => ({ ...o, mode: opts.clampFor(targetList ? targetList[o.location] : o.location) }))
+    .filter(o => o.mode && /^(float|vec[234])$/.test(o.type));
+  if (clamps.length && (fsPost || /\bvoid\s+main\s*\(\s*(void)?\s*\)/.test(fs))) {
+    if (!fsPost) {
+      fs = fs.replace(/\bvoid\s+main\s*\(\s*(void)?\s*\)/, 'void iris_user_main()');
+      fsPost = '\nvoid main() { iris_user_main(); }\n';
+    }
+    fsPre.push(NORMALIZED_HELPERS);
+    fsPost = fsPost.replace(/\s*\}\n$/, clamps.map(o => ` ${o.name} = iris_${o.mode}(${o.name});`).join('') + ' }\n');
   }
 
   // Collect int-typed globals for the implicit int->float fixer (in compile step)
@@ -191,21 +217,28 @@ function translateProgram(vsText, fsText, opts) {
 
 // ---------------------------------------------------------------- implicit conversion fixer
 // Desktop GLSL silently converts int -> float ("float x = 1;", "1.0 / shadowMapResolution").
-// GLSL ES does not. When WebGL rejects a line for a type mismatch we rewrite just that line:
-//   level 1: integer literals -> float literals (outside [] and int constructors)
+// GLSL ES does not. When WebGL rejects a statement for a type mismatch, GlslFix (glslfix.js) types the
+// statement and inserts exactly the conversions desktop GLSL would have made. If it can't make sense of
+// a line, this blunter fallback rewrites just that line:
+//   level 1: integer literals -> float literals (outside simple [] indices, int declarations and int constructors)
 //   level 2: also wrap known int variables in float(...)
-const CONVERSION_ERR = /cannot convert|wrong operand types|no matching overloaded function|dimension mismatch|mismatch|type mismatch|constructor|operands|implicit/i;
+const CONVERSION_ERR = /cannot convert|wrong operand types|no matching overloaded function|dimension mismatch|mismatch|type mismatch|constructor|operands|implicit|return is not matching/i;
 
 function floatifyLine(line, level, ints) {
-  // protect bracketed index expressions and integer constructors
+  // protect simple index expressions, int declarations' initializers and integer constructors
   const keep = [];
-  let s = line.replace(/\[[^\[\]]*\]|\b(?:int|ivec[234]|uint|uvec[234]|texelFetch|textureSize|bool)\s*\([^()]*\)|#\w+.*$/g, m => { keep.push(m); return `\u0001${keep.length - 1}\u0001`; });
-  s = s.replace(/(^|[^\w.])(\d+)(?![\w.]|\u0001)/g, (m, pre, num) => pre + num + '.0');
+  const protect = m => { keep.push(m); return `\u0001${keep.length - 1}\u0001`; };
+  let s = line.replace(/#\w+.*$/, protect)
+    .replace(/\b(?:int|uint|ivec[234]|uvec[234])\s+\w+\s*=[^,;]*/g, protect)
+    .replace(/\[[^\[\]()]*\]|\b(?:int|ivec[234]|uint|uvec[234]|texelFetch|textureSize|bool)\s*\([^()]*\)/g, protect);
+  // only plain decimal integers become floats; 1e-06, 0x1F, 2u and 1.5 are left alone
+  s = s.replace(/(^|[^\w.])((?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+|0[xX][0-9a-fA-F]+[uU]?|\d+[uU]?)(?![\w.]|\u0001)/g,
+    (m, pre, num) => (/^\d+$/.test(num) ? pre + num + '.0' : m));
   if (level >= 2) {
     for (const entry of ints) {
       const [name, type] = entry.split(':');
       const ft = type === 'int' ? 'float' : 'vec' + type.slice(-1);
-      s = s.replace(new RegExp('(^|[^\\w.])' + name + '\\b(?!\\s*[\\[(=]|\\s*\\.\\s*[xyzwrgba]+\\s*=)', 'g'), (m, pre) => `${pre}${ft}(${name})`);
+      s = s.replace(new RegExp('(^|[^\\w.])' + name + '\\b(?!\\s*[\\[(]|\\s*=(?!=)|\\s*\\.\\s*[xyzwrgba]+\\s*=)', 'g'), (m, pre) => `${pre}${ft}(${name})`);
     }
   }
   return s.replace(/\u0001(\d+)\u0001/g, (_, i) => keep[+i]);
